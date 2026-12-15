@@ -21,6 +21,31 @@ if (!url || !cle || !dossier) {
   process.exit(2);
 }
 
+// La clé publique (« anon » ou « sb_publishable_… ») ne voit aucun seau privé : la copie
+// finirait « 0 fichier » sans erreur. On la refuse d'emblée.
+function verifierCle(valeur) {
+  if (valeur.startsWith("sb_publishable_"))
+    return "clé publique (sb_publishable_…)";
+  if (valeur.startsWith("eyJ")) {
+    try {
+      const charge = JSON.parse(
+        Buffer.from(valeur.split(".")[1], "base64url").toString(),
+      );
+      if (charge.role !== "service_role") return `clé « ${charge.role} »`;
+    } catch {
+      return "clé illisible";
+    }
+  }
+  return null;
+}
+const refus = verifierCle(cle);
+if (refus) {
+  console.error(
+    `SUPABASE_SERVICE_ROLE_KEY contient une ${refus} : il faut la clé service_role (ou sb_secret_…), voir docs/SAUVEGARDE.md.`,
+  );
+  process.exit(1);
+}
+
 // Ancienne clé « service_role » (un JWT, « eyJ… ») : en-têtes apikey et Authorization. Nouvelle
 // clé secrète (« sb_secret_… ») : apikey seulement, Supabase la convertit lui-même.
 const entetes = cle.startsWith("eyJ")

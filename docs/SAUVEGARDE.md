@@ -9,6 +9,8 @@ Chaque nuit vers 3 h (heure de Paris), la GitHub Action `.github/workflows/sauve
 | Le code, avec tout son historique                        | `code.bundle` et `code.zip` | idem                                               |
 | Les fichiers de Supabase Storage                         | dossier `stockage/`         | toujours                                           |
 
+Une nuit où ni la base ni le code n'ont changé depuis la dernière sauvegarde, aucune nouvelle copie n'est faite (l'Action le note « Ni la base ni le code n'ont changé », coche verte). L'empreinte de la dernière sauvegarde est rangée dans `empreinte.txt` du dossier de l'appli. Un lancement à la main sauvegarde toujours, et le 1er du mois aussi. La plus récente sauvegarde quotidienne et la plus récente mensuelle ne sont jamais retirées, même anciennes. Les fichiers de Storage ne partent que s'ils sont nouveaux ou modifiés.
+
 Le compte de service Google et le Drive partagé sont communs à toutes les applis sauvegardées ainsi ; chacune a son dossier.
 
 ## Mise en place
