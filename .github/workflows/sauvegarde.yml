@@ -106,17 +106,43 @@ jobs:
           fi
           node scripts/sauvegarde-stockage.mjs stockage
 
+      - name: Comparer avec la dernière sauvegarde
+        id: empreinte
+        run: |
+          # Empreinte du contenu de la base (lignes de commentaires et clés aléatoires de
+          # pg_dump écartées) et du dernier commit : identique à celle de la dernière
+          # sauvegarde envoyée, rien n'a changé.
+          {
+            pg_restore sortie/base.dump | grep -v -e '^--' -e '^\\restrict' -e '^\\unrestrict'
+            if [ -f sortie/auth.dump ]; then
+              pg_restore sortie/auth.dump | grep -v -e '^--' -e '^\\restrict' -e '^\\unrestrict'
+            fi
+            git rev-parse HEAD
+          } | sha256sum | cut -d' ' -f1 > "$RUNNER_TEMP/empreinte.txt"
+          precedente=$(rclone cat "gdrive:$DOSSIER/empreinte.txt" 2>/dev/null || true)
+          # Un lancement à la main sauvegarde toujours (test, relance).
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ] && [ "$(cat "$RUNNER_TEMP/empreinte.txt")" = "$precedente" ]; then
+            echo "changements=non" >> "$GITHUB_OUTPUT"
+            echo "::notice::Ni la base ni le code n'ont changé depuis la dernière sauvegarde : pas de nouvelle copie."
+          else
+            echo "changements=oui" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Envoyer sur Google Drive
         run: |
           jour=$(TZ=Europe/Paris date +%F)
-          ls -lh sortie
-          rclone copy sortie "gdrive:$DOSSIER/quotidiennes/$jour" --stats-one-line -v
-          # Le 1er du mois, une copie gardée un an.
+          if [ "${{ steps.empreinte.outputs.changements }}" = "oui" ]; then
+            ls -lh sortie
+            rclone copy sortie "gdrive:$DOSSIER/quotidiennes/$jour" --stats-one-line -v
+            rclone copyto "$RUNNER_TEMP/empreinte.txt" "gdrive:$DOSSIER/empreinte.txt"
+          fi
+          # Le 1er du mois, une copie gardée un an, même sans changement.
           if [ "$(TZ=Europe/Paris date +%d)" = "01" ]; then
             rclone copy sortie "gdrive:$DOSSIER/mensuelles/$(TZ=Europe/Paris date +%Y-%m)" --stats-one-line -v
           fi
-          # Fichiers de Storage : copie cumulative, jamais de suppression sur le Drive. Un fichier
-          # remplacé chez Supabase garde son ancienne version dans stockage-remplaces/<jour>.
+          # Fichiers de Storage : copie cumulative, seuls les fichiers nouveaux ou modifiés partent ;
+          # jamais de suppression sur le Drive. Un fichier remplacé chez Supabase garde son
+          # ancienne version dans stockage-remplaces/<jour>.
           if [ -d stockage ]; then
             # Sans -v : les noms des fichiers n'apparaissent pas dans le journal de l'Action.
             rclone copy stockage gdrive:$DOSSIER/stockage --checksum \
@@ -126,12 +152,22 @@ jobs:
 
       - name: Retirer les anciennes sauvegardes
         run: |
-          rclone mkdir gdrive:$DOSSIER/quotidiennes
-          rclone mkdir gdrive:$DOSSIER/mensuelles
-          rclone delete gdrive:$DOSSIER/quotidiennes --min-age 30d -v
-          rclone rmdirs gdrive:$DOSSIER/quotidiennes --leave-root -v
-          rclone delete gdrive:$DOSSIER/mensuelles --min-age 400d -v
-          rclone rmdirs gdrive:$DOSSIER/mensuelles --leave-root -v
+          # Quotidiennes de plus de 30 jours, mensuelles de plus de 400 jours ; la plus récente
+          # de chaque série reste toujours, même ancienne (appli sans changement depuis longtemps).
+          retirer() {
+            dossier="gdrive:$DOSSIER/$1"
+            rclone mkdir "$dossier"
+            noms=$(rclone lsf --dirs-only "$dossier" | sed 's:/$::' | sort)
+            garder=$(echo "$noms" | tail -n 1)
+            for nom in $noms; do
+              if [ "$nom" != "$garder" ] && [[ "$nom" < "$2" ]]; then
+                echo "Retrait de $1/$nom"
+                rclone purge "$dossier/$nom"
+              fi
+            done
+          }
+          retirer quotidiennes "$(TZ=Europe/Paris date -d '30 days ago' +%F)"
+          retirer mensuelles "$(TZ=Europe/Paris date -d '400 days ago' +%Y-%m)"
 
       - name: Signaler l'échec de la copie de Storage
         if: steps.stockage.outcome == 'failure'
