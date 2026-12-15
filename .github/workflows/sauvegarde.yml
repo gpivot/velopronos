@@ -1,0 +1,140 @@
+# Sauvegarde de chaque nuit vers Google Drive : base Supabase, code et fichiers de
+# Supabase Storage. Mode d'emploi, configuration et restauration : docs/SAUVEGARDE.md.
+name: Sauvegarde
+
+on:
+  schedule:
+    # 2 h 20 UTC : 3 h 20 à Paris en hiver, 4 h 20 en été.
+    - cron: "20 2 * * *"
+  # Bouton « Run workflow » de l'onglet Actions, pour tester ou relancer à la main.
+  workflow_dispatch:
+
+concurrency:
+  group: sauvegarde
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sauvegarder:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      # rclone lit sa configuration dans ces variables (distant « gdrive ») : compte de service
+      # Google et Drive partagé où il dépose les sauvegardes.
+      RCLONE_CONFIG_GDRIVE_TYPE: drive
+      RCLONE_CONFIG_GDRIVE_SCOPE: drive
+      RCLONE_CONFIG_GDRIVE_SERVICE_ACCOUNT_CREDENTIALS: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+      RCLONE_CONFIG_GDRIVE_TEAM_DRIVE: ${{ secrets.GDRIVE_SHARED_DRIVE_ID }}
+      # Version du client PostgreSQL : au moins celle de la base Supabase
+      # (Project Settings > Infrastructure).
+      PG_VERSION: "17"
+      # Dossier de cette appli sur le Drive partagé (une appli par dossier).
+      DOSSIER: velopronos
+      # Comptes de Supabase Auth (schéma auth) : "oui" pour une appli qui s'en sert.
+      SAUVEGARDER_AUTH: "oui"
+      # Garde-fou : nombre minimal de tables attendues dans l'export.
+      TABLES_MIN: "25"
+    steps:
+      - name: Vérifier les secrets
+        run: |
+          manque=0
+          for nom in SUPABASE_DB_URL RCLONE_CONFIG_GDRIVE_SERVICE_ACCOUNT_CREDENTIALS RCLONE_CONFIG_GDRIVE_TEAM_DRIVE; do
+            if [ -z "${!nom}" ]; then
+              echo "::error::Secret manquant pour $nom (voir docs/SAUVEGARDE.md)."
+              manque=1
+            fi
+          done
+          exit $manque
+
+      - uses: actions/checkout@v4
+        with:
+          # Tout l'historique, pour que l'archive du code le garde.
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Installer pg_dump et rclone
+        run: |
+          # Dépôt officiel de PostgreSQL, pour une version récente de pg_dump.
+          sudo apt-get install -y -qq postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq "postgresql-client-$PG_VERSION" rclone
+          echo "/usr/lib/postgresql/$PG_VERSION/bin" >> "$GITHUB_PATH"
+
+      - name: Exporter la base Supabase
+        run: |
+          mkdir -p sortie
+          # Schéma public : toutes les tables de l'app (Prisma), migrations comprises.
+          pg_dump "$SUPABASE_DB_URL" --format=custom --schema=public --no-owner --no-privileges \
+            --file=sortie/base.dump
+          # Contrôle : le fichier se relit et contient bien des tables.
+          tables=$(pg_restore --list sortie/base.dump | grep -c " TABLE DATA public ")
+          echo "Tables exportées : $tables"
+          if [ "$tables" -lt "$TABLES_MIN" ]; then
+            echo "::error::L'export de la base ne contient que $tables tables."
+            exit 1
+          fi
+          # Comptes des utilisateurs (Supabase Auth) : données seules, à recharger dans le
+          # schéma auth d'un projet Supabase neuf.
+          if [ "$SAUVEGARDER_AUTH" = "oui" ]; then
+            pg_dump "$SUPABASE_DB_URL" --format=custom --schema=auth --data-only --no-owner \
+              --no-privileges --file=sortie/auth.dump
+            pg_restore --list sortie/auth.dump > /dev/null
+          fi
+
+      - name: Archiver le code
+        run: |
+          git bundle create sortie/code.bundle --all
+          git archive --format=zip --output=sortie/code.zip HEAD
+
+      - name: Copier les fichiers de Supabase Storage
+        id: stockage
+        # Une panne ici n'empêche pas d'envoyer la base et le code ; l'Action finit en échec.
+        continue-on-error: true
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SERVICE_ROLE_KEY" ]; then
+            echo "::warning::SUPABASE_URL ou SUPABASE_SERVICE_ROLE_KEY manquant : fichiers de Storage non sauvegardés."
+            exit 0
+          fi
+          node scripts/sauvegarde-stockage.mjs stockage
+
+      - name: Envoyer sur Google Drive
+        run: |
+          jour=$(TZ=Europe/Paris date +%F)
+          ls -lh sortie
+          rclone copy sortie "gdrive:$DOSSIER/quotidiennes/$jour" --stats-one-line -v
+          # Le 1er du mois, une copie gardée un an.
+          if [ "$(TZ=Europe/Paris date +%d)" = "01" ]; then
+            rclone copy sortie "gdrive:$DOSSIER/mensuelles/$(TZ=Europe/Paris date +%Y-%m)" --stats-one-line -v
+          fi
+          # Fichiers de Storage : copie cumulative, jamais de suppression sur le Drive. Un fichier
+          # remplacé chez Supabase garde son ancienne version dans stockage-remplaces/<jour>.
+          if [ -d stockage ]; then
+            # Sans -v : les noms des fichiers n'apparaissent pas dans le journal de l'Action.
+            rclone copy stockage gdrive:$DOSSIER/stockage --checksum \
+              --backup-dir "gdrive:$DOSSIER/stockage-remplaces/$jour"
+            rclone size gdrive:$DOSSIER/stockage
+          fi
+
+      - name: Retirer les anciennes sauvegardes
+        run: |
+          rclone mkdir gdrive:$DOSSIER/quotidiennes
+          rclone mkdir gdrive:$DOSSIER/mensuelles
+          rclone delete gdrive:$DOSSIER/quotidiennes --min-age 30d -v
+          rclone rmdirs gdrive:$DOSSIER/quotidiennes --leave-root -v
+          rclone delete gdrive:$DOSSIER/mensuelles --min-age 400d -v
+          rclone rmdirs gdrive:$DOSSIER/mensuelles --leave-root -v
+
+      - name: Signaler l'échec de la copie de Storage
+        if: steps.stockage.outcome == 'failure'
+        run: |
+          echo "::error::Base et code envoyés, mais pas les fichiers de Supabase Storage (voir l'étape « Copier les fichiers »)."
+          exit 1
